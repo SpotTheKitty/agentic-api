@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 mod common;
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use agentic_core::executor::ExecutionContext;
@@ -21,11 +22,19 @@ impl Drop for Gateway {
 }
 
 async fn gateway() -> Gateway {
+    gateway_with(None, None).await
+}
+
+async fn gateway_with(api_key: Option<&str>, body_limit: Option<NonZeroUsize>) -> Gateway {
     let files = tempfile::tempdir().unwrap();
     let mut config = test_config("http://127.0.0.1:1");
+    config.openai_api_key = api_key.map(str::to_owned);
     config.db_url = Some("sqlite::memory:".into());
     config.tools.file_search.files_storage_dir = Some(files.path().to_owned());
     let mut state = test_state(&config);
+    if let Some(limit) = body_limit {
+        state.max_request_body_size = limit;
+    }
     state.exec_ctx = Arc::new(ExecutionContext::from_config(&config).await.unwrap());
     let (url, task) = spawn_gateway(state).await;
     Gateway { url, task, files }
@@ -35,6 +44,154 @@ fn multipart(filename: &str, text: &str) -> String {
     format!(
         "--upload\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nassistants\r\n--upload\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\n{text}\r\n--upload--\r\n"
     )
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers authentication across upload, download, search, and deletion"
+)]
+async fn local_file_search_routes_require_the_configured_api_key() {
+    let server = gateway_with(Some("secret"), None).await;
+    let client = reqwest::Client::new();
+    let files_url = format!("{}/v1/files", server.url);
+    assert_eq!(
+        client.get(&files_url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&files_url)
+            .bearer_auth("incorrect")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&files_url)
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let file = api_json(
+        client
+            .post(&files_url)
+            .bearer_auth("secret")
+            .header("content-type", "multipart/form-data; boundary=upload")
+            .body(multipart("private.txt", "private content")),
+    )
+    .await;
+    let file_resource_url = format!("{files_url}/{}", file["id"].as_str().unwrap());
+    let store = api_json(
+        client
+            .post(format!("{}/v1/vector_stores", server.url))
+            .bearer_auth("secret")
+            .json(&json!({"file_ids":[file["id"]]})),
+    )
+    .await;
+    let search_url = format!(
+        "{}/v1/vector_stores/{}/search",
+        server.url,
+        store["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        client
+            .get(format!("{file_resource_url}/content"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&search_url)
+            .json(&json!({"query":"private"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client.delete(&file_resource_url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{file_resource_url}/content"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(&search_url)
+            .bearer_auth("secret")
+            .json(&json!({"query":"private"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .delete(&file_resource_url)
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn local_file_search_routes_enforce_the_configured_body_limit() {
+    let server = gateway_with(None, NonZeroUsize::new(256)).await;
+    let client = reqwest::Client::new();
+    assert_eq!(
+        client
+            .post(format!("{}/v1/files", server.url))
+            .header("content-type", "multipart/form-data; boundary=upload")
+            .body(multipart("large.txt", &"x".repeat(300)))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/v1/vector_stores", server.url))
+            .json(&json!({"name":"x".repeat(300)}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/v1/vector_stores", server.url))
+            .json(&json!({"name":"small"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }
 
 async fn api_json(request: reqwest::RequestBuilder) -> Value {

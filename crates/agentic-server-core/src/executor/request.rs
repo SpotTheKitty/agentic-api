@@ -263,7 +263,14 @@ impl ExecutionContext {
             cfg.tools.file_search.clone(),
         )
         .await
-        .map_err(|error| Error::Config(error.public_message()))?;
+        .map_err(|error| {
+            tracing::error!(
+                error = ?error,
+                sqlite_vec_extension_path = ?cfg.tools.file_search.sqlite_vec_extension_path,
+                "file search initialization failed"
+            );
+            Error::Config(error.public_message())
+        })?;
         if let Err(error) = file_search.reconcile_blob_cleanup().await {
             tracing::warn!(%error, "file blob reconciliation will retry while the gateway runs");
         }

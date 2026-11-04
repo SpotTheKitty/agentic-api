@@ -17,14 +17,9 @@ use serde::Serialize;
 use crate::app::AppState;
 use crate::handler::common::executor_error_response;
 
-pub(crate) fn router() -> Router<AppState> {
+pub(crate) fn router(max_request_body_size: usize) -> Router<AppState> {
     Router::new()
-        .route(
-            "/v1/files",
-            post(upload_file)
-                .get(list_files)
-                .layer(DefaultBodyLimit::max(MAX_FILE_BYTES + 64 * 1024)),
-        )
+        .route("/v1/files", post(upload_file).get(list_files))
         .route("/v1/files/{file_id}", get(get_file).delete(delete_file))
         .route("/v1/files/{file_id}/content", get(file_content))
         .route("/v1/vector_stores", post(create_vector_store).get(list_vector_stores))
@@ -41,6 +36,7 @@ pub(crate) fn router() -> Router<AppState> {
             get(get_vector_store_file).delete(detach_file),
         )
         .route("/v1/vector_stores/{store_id}/search", post(search))
+        .layer(DefaultBodyLimit::max(max_request_body_size))
 }
 
 fn service(state: &AppState) -> Result<&FileSearchService, Box<Response>> {
@@ -91,6 +87,10 @@ fn invalid(message: impl Into<String>) -> Response {
     error(&FileSearchError::InvalidRequest(message.into()))
 }
 
+fn payload_too_large() -> Response {
+    executor_error_response(ExecutorError::PayloadTooLarge("Request body exceeds the limit".into()))
+}
+
 fn result<T: Serialize>(value: Result<T, FileSearchError>) -> Response {
     match value {
         Ok(value) => Json(value).into_response(),
@@ -102,7 +102,7 @@ fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Box<Response>> {
     body.map(|Json(value)| value).map_err(|rejection| {
         Box::new({
             if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                executor_error_response(ExecutorError::PayloadTooLarge("Request body exceeds the limit".into()))
+                payload_too_large()
             } else {
                 invalid(rejection.body_text())
             }
@@ -130,8 +130,10 @@ pub(crate) async fn upload_file(
         Ok(service) => service,
         Err(error) => return *error,
     };
-    let Ok(mut multipart) = multipart else {
-        return invalid("Expected multipart/form-data with file and purpose fields");
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => return payload_too_large(),
+        Err(_) => return invalid("Expected multipart/form-data with file and purpose fields"),
     };
     let mut purpose = None;
     let mut uploaded = None;
@@ -186,7 +188,7 @@ pub(crate) async fn upload_file(
 
 fn multipart_error(failure: &axum::extract::multipart::MultipartError) -> Response {
     if failure.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        executor_error_response(ExecutorError::PayloadTooLarge("Upload exceeds 20 MiB".into()))
+        payload_too_large()
     } else {
         invalid("Malformed multipart upload")
     }

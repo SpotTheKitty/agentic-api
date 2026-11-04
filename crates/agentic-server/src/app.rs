@@ -358,8 +358,15 @@ pub fn build_router_with_auth(
         retrieval_route = retrieval_route.route_layer(middleware::from_fn_with_state(key.clone(), require_api_key));
         input_items_route = input_items_route.route_layer(middleware::from_fn_with_state(key.clone(), require_api_key));
     }
+    let mut file_search_routes = crate::handler::http::file_search::router(state.max_request_body_size.get());
+    if authenticator.is_none()
+        && let Some(key) = state.openai_api_key.as_ref().filter(|key| !key.is_empty())
+    {
+        file_search_routes =
+            file_search_routes.route_layer(middleware::from_fn_with_state(key.clone(), require_api_key));
+    }
     let protected_routes = Router::new()
-        .merge(crate::handler::http::file_search::router())
+        .merge(file_search_routes)
         .route("/v1/conversations", post(create_conversation))
         .route(
             "/v1/conversations/{conversation_id}",
